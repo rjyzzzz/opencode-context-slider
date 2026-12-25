@@ -1,11 +1,11 @@
 import ui from "@opencode/ui"
-import { MAX_K, MIN_K, display, folder, isAstra, validK } from "./limits"
-import type { Change, ModelId, Snapshot } from "./limits"
+import { display, estimate, findModel, folder, scale, validInput } from "./limits"
+import type { Change, ModelRef, Snapshot } from "./limits"
 
 export function addHeader(
   ctx: WindowContext,
   request: (directory: string, change?: Change) => Promise<Snapshot>,
-  open: (directory: string, id: ModelId) => void,
+  open: (directory: string, ref: ModelRef) => void,
 ) {
   const server = ctx.GetService("Server")
   const sessions = ctx.GetService("Sessions")
@@ -13,7 +13,7 @@ export function addHeader(
   const toast = ctx.GetService("Toast")
   const changed = ctx.CreateSignal()
   let snapshot: Snapshot | undefined
-  let draft: { key: string; k: number } | undefined
+  let draft: { key: string; input: number } | undefined
   let saving = false
   let generation = 0
   let lastSession = ""
@@ -28,7 +28,7 @@ export function addHeader(
     changed.Fire()
   }
 
-  // Load both budgets once per location change, never from the render callback.
+  // Load the catalog once per location change, never from the render callback.
   function refresh() {
     const directory = routedDirectory()
     const ticket = ++generation
@@ -45,8 +45,8 @@ export function addHeader(
     })
   }
 
-  function apply(change: Change & { inputK: number }, key: string) {
-    if (saving || draft?.key !== key || draft.k !== change.inputK) return
+  function apply(change: Change & { input: number }, key: string) {
+    if (saving || draft?.key !== key || draft.input !== change.input) return
     saving = true
     generation++
     changed.Fire()
@@ -54,8 +54,8 @@ export function addHeader(
       try {
         const data = await request(change.directory, change)
         update(data)
-        const actual = data.models.find((m) => m.id === change.id)
-        if (data.error || !actual || actual.input !== change.inputK * 1000)
+        const actual = findModel(data.models, change)
+        if (data.error || !actual || actual.input !== change.input)
           toast.Error("上限未更新", "请核对当前值，再重新调节。")
         else toast.Success(`上下文上限已设为 ${display(actual.input)}`, "下次模型请求时生效")
       } catch {
@@ -88,42 +88,44 @@ export function addHeader(
     render: (view, props) => {
       const session = props.sessionId ? sessions.Get(props.sessionId) : sessions.Routed()
       const model = composer.Model()
+      const providerID = model?.providerId ?? session?.providerId
       const id = model?.modelId ?? session?.modelId
       const directory = props.directory || session?.directory || composer.Directory()
-      if (!directory || !server.IsLocal() || (model?.providerId ?? session?.providerId) !== "openai" || !isAstra(id))
-        return null
+      if (!directory || !server.IsLocal() || !providerID || !id) return null
+      const ref = { providerID, id }
       const catalog = snapshot && folder(snapshot.directory) === folder(directory) ? snapshot : undefined
-      const entry = catalog?.models.find((m) => m.id === id)
-      const key = `${props.sessionId}:${catalog?.directory ?? directory}:${id}:${entry?.input}`
+      const entry = catalog && findModel(catalog.models, ref)
+      if (catalog && !entry) return null
+      const key = JSON.stringify([props.sessionId, catalog?.directory ?? directory, providerID, id, entry?.input])
       return view.Memo("context", `${key}:${props.compact}:${changed.Version()}`, () => {
-        const details = view.Handler(() => open(directory, id))
+        const details = view.Handler(() => open(directory, ref))
         if (!catalog || !entry || props.compact) return ui.iconButton({
           key: "context-settings", icon: "sliders", variant: "ghost", size: "small",
           label: "调节上下文长度", help: entry ? `输入上限 ${display(entry.input)}` : "调节上下文长度 · /ctx",
           onPress: details,
         })
-        const current = entry.input / 1000
-        const k = draft?.key === key ? draft.k : current
-        const editing = k !== current
-        const note = k < current ? "缩小后长会话可能压缩" : "较长的输入可能消耗更多额度"
+        const input = draft?.key === key ? draft.input : entry.input
+        const editing = input !== entry.input
+        const range = scale(entry)
+        const note = input < entry.input ? "缩小后长会话可能压缩" : "请确认服务端支持，长输入可能消耗更多额度"
         // Reserve the same width for both states so the slider stays put during a drag.
         return ui.row({ h: 26, align: "center", gap: 4 }, [
           ui.slider({
-            key: "header-limit", w: 108, size: "small", min: MIN_K, max: MAX_K, step: 1,
-            value: Math.min(MAX_K, Math.max(MIN_K, k)), disabled: saving,
-            help: `上下文输入上限 · ${k}K · 拖动后点应用`,
+            key: "header-limit", w: 108, size: "small", ...range,
+            value: Math.min(range.max, Math.max(range.min, input)), disabled: saving,
+            help: `${providerID} / ${id} · 输入上限 ${display(input)} · 拖动后点应用`,
             onChange: view.Handler((event) => {
               const next = Math.round(event.numberValue ?? NaN)
-              if (saving || !validK(next)) return
-              draft = next === current ? undefined : { key, k: next }
+              if (saving || !validInput(next)) return
+              draft = next === entry.input ? undefined : { key, input: next }
               changed.Fire()
             }),
           }),
           editing ? ui.row({ w: 104, align: "center", gap: 2 }, [
             ui.button({
-              key: "apply", text: saving ? "保存中…" : `应用 ${k}K`, w: 78, variant: "primary", size: "small",
-              disabled: saving, help: `约在 ${display(k * 850)} 时压缩。${note}。`,
-              onPress: view.Handler(() => apply({ directory: catalog.directory, id, expected: entry.input, inputK: k }, key)),
+              key: "apply", text: saving ? "保存中…" : `应用 ${display(input)}`, w: 78, variant: "primary", size: "small",
+              disabled: saving, help: `${estimate(input)}。${note}。`,
+              onPress: view.Handler(() => apply({ directory: catalog.directory, providerID, id, expected: entry.input, input }, key)),
             }),
             ui.iconButton({
               key: "cancel", icon: "close", variant: "ghost", size: "small", disabled: saving,

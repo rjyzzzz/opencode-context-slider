@@ -1,8 +1,11 @@
 import { Plugin, Rpc } from "@opencode/plugin"
-import { FAST, MAX_K, MIN_K, PLUGIN, STANDARD, isAstra, validK } from "./gui/limits.ts"
-import type { Change, Entry, ModelId, Snapshot } from "./gui/limits.ts"
+import { MAX_INPUT, PLUGIN, findModel, validInput } from "./gui/limits.ts"
+import type { Change, Entry, ModelRef, Snapshot } from "./gui/limits.ts"
 
-const modelID = { type: "string", enum: [STANDARD, FAST] } as const
+const modelRef = {
+  providerID: { type: "string", minLength: 1 },
+  id: { type: "string", minLength: 1 },
+} as const
 const output = {
   type: "object",
   required: ["directory", "models"],
@@ -14,9 +17,14 @@ const output = {
       type: "array",
       items: {
         type: "object",
-        required: ["id", "input", "custom"],
+        required: ["providerID", "id", "input", "defaultInput", "custom"],
         additionalProperties: false,
-        properties: { id: modelID, input: { type: "integer" }, custom: { type: "boolean" } },
+        properties: {
+          ...modelRef,
+          input: { type: "integer" },
+          defaultInput: { type: "integer" },
+          custom: { type: "boolean" },
+        },
       },
     },
   },
@@ -29,13 +37,13 @@ const rpc = Rpc.define({
     apply: {
       input: {
         type: "object",
-        required: ["directory", "id", "expected", "inputK"],
+        required: ["directory", "providerID", "id", "expected", "input"],
         additionalProperties: false,
         properties: {
           directory: { type: "string" },
-          id: modelID,
-          expected: { type: "integer", minimum: 1 },
-          inputK: { anyOf: [{ type: "integer", minimum: MIN_K, maximum: MAX_K }, { type: "null" }] },
+          ...modelRef,
+          expected: { type: "integer", minimum: 0 },
+          input: { anyOf: [{ type: "integer", minimum: 1, maximum: MAX_INPUT }, { type: "null" }] },
         },
       },
       output,
@@ -44,66 +52,112 @@ const rpc = Rpc.define({
   events: {},
 })
 
+type Override = ModelRef & { input: number }
+const key = ({ providerID, id }: ModelRef) => JSON.stringify([providerID, id])
+
+function isChat(model: { enabled: boolean; type?: string; capabilities?: { output?: readonly string[] } }) {
+  if (!model.enabled) return false
+  // OpenAI-compatible and local models may omit type in the v2 catalog.
+  if (model.type) return model.type === "chat"
+  const output = model.capabilities?.output
+  return !output?.length || output.includes("text")
+}
+
+function windowSize(limit: { input?: number; context: number }): number {
+  const input = limit.input ?? 0
+  if (input > 0 && limit.context > 0) return Math.min(input, limit.context)
+  return Math.max(0, input, limit.context)
+}
+
+function isOverride(value: unknown): value is Override {
+  if (!value || typeof value !== "object") return false
+  const ref = value as Partial<Override>
+  return typeof ref.id === "string" && !!ref.id &&
+    typeof ref.providerID === "string" && !!ref.providerID && validInput(ref.input)
+}
+
 export default Plugin.define({
   id: PLUGIN,
   async setup(ctx) {
     const directory = ctx.location.directory
-    // Plugin storage can be shared across locations. Never key solely by model.
-    const key = (id: ModelId) => `v1/${encodeURIComponent(directory)}/${id}`
-    const saved = new Map<ModelId, number>()
-    for (const id of [STANDARD, FAST] as const) {
-      const k = await ctx.storage.get(key(id))
-      if (validK(k)) saved.set(id, k)
+    const scope = encodeURIComponent(directory)
+    const storageKey = `v2/${scope}`
+    const saved = new Map<string, Override>()
+    const stored = await ctx.storage.get(storageKey)
+    if (Array.isArray(stored)) {
+      for (const record of stored) {
+        if (isOverride(record)) saved.set(key(record), record)
+      }
+    } else if (stored === undefined) {
+      // v1 stored two OpenAI overrides in thousands of tokens. An empty v2 list
+      // represents an explicit reset and must not revive those legacy settings.
+      for (const id of ["gpt-6.3-astra", "gpt-6.3-astra-fast"]) {
+        const k = await ctx.storage.get(`v1/${scope}/${id}`)
+        if (typeof k !== "number" || !Number.isInteger(k) || k < 128 || k > 872) continue
+        const record = { providerID: "openai", id, input: k * 1000 }
+        saved.set(key(record), record)
+      }
     }
 
+    const defaults = new Map<string, number>()
     await ctx.model.transform((editor) => {
-      for (const [id, k] of saved) {
-        const original = editor.get("openai", id)
-        if (!original || !isAstra(original.modelID)) continue
-        editor.update("openai", id, (draft) => {
-          draft.limit.input = k * 1000
-          draft.limit.context = draft.limit.input + draft.limit.output
+      defaults.clear()
+      for (const [modelKey, { providerID, id, input }] of saved) {
+        const original = editor.get(providerID, id)
+        if (!original || !isChat(original)) continue
+        const base = windowSize(original.limit)
+        defaults.set(modelKey, base)
+        // Some providers include the output budget in the total; others report
+        // input == context. Keep each model's original margin and output limit.
+        const margin = Math.max(0, original.limit.context - base)
+        editor.update(providerID, id, (draft) => {
+          draft.limit.input = input
+          draft.limit.context = Math.max(input + margin, draft.limit.output)
         })
       }
     })
 
-    // Project only the numeric limits. Never serialize model settings or credentials.
+    // Never serialize provider settings, headers, credentials or request bodies.
     async function status(): Promise<Snapshot> {
       const { data } = await ctx.model.list()
       const models: Entry[] = []
       for (const m of data) {
-        if (m.providerID !== "openai" || !m.enabled || !isAstra(m.id) || !isAstra(m.modelID)) continue
-        const input = Math.min(m.limit.input ?? m.limit.context, m.limit.context)
-        models.push({ id: m.id, input, custom: saved.has(m.id) })
+        if (!isChat(m)) continue
+        const input = windowSize(m.limit)
+        const modelKey = key(m)
+        models.push({
+          providerID: m.providerID, id: m.id, input,
+          defaultInput: defaults.get(modelKey) ?? input, custom: saved.has(modelKey),
+        })
       }
       return { directory, models }
     }
 
     async function apply(change: Change): Promise<Snapshot> {
-      const { id, inputK } = change
+      const { providerID, id, input } = change
       const before = await status()
-      const current = before.models.find((m) => m.id === id)
-      if (!isAstra(id) || (inputK !== null && !validK(inputK)) || change.directory !== directory)
+      const current = findModel(before.models, change)
+      if (!current || (input !== null && !validInput(input)) || change.directory !== directory)
         return { ...before, error: "invalid" }
-      if (!current || current.input !== change.expected) return { ...before, error: "stale" }
+      if (current.input !== change.expected) return { ...before, error: "stale" }
 
       // OpenCode replays transforms on a fresh catalog. Removing the override therefore
       // follows the actual provider default, even if a future release changes it.
-      const previous = saved.get(id)
-      if (inputK === null) saved.delete(id)
-      else saved.set(id, inputK)
+      const modelKey = key(change)
+      const previous = saved.get(modelKey)
+      if (input === null) saved.delete(modelKey)
+      else saved.set(modelKey, { providerID, id, input })
       try {
         await ctx.model.reload()
         const after = await status()
-        const effective = after.models.find((m) => m.id === id)
-        if (!effective || (inputK !== null && effective.input !== inputK * 1000))
+        const effective = findModel(after.models, change)
+        if (!effective || (input !== null && effective.input !== input))
           throw new Error("override not effective")
-        if (inputK === null) await ctx.storage.remove(key(id))
-        else await ctx.storage.set(key(id), inputK)
+        await ctx.storage.set(storageKey, Array.from(saved.values()))
         return after
       } catch {
-        if (previous === undefined) saved.delete(id)
-        else saved.set(id, previous)
+        if (previous === undefined) saved.delete(modelKey)
+        else saved.set(modelKey, previous)
         await ctx.model.reload()
         return { ...(await status()), error: "not-applied" }
       }

@@ -1,7 +1,7 @@
 id = "astra-context"
-name = "Astra 上下文"
-description = "在会话右上角拖动滑块，或使用 /ctx，按目录分别调节 GPT-6.3 Astra 和 Fast 的输入窗口。"
-version = "1.1.0"
+name = "上下文滑块 · Context Slider"
+description = "拖动会话右上角的滑块，或使用 /ctx，按目录、提供商和聊天模型调节上下文输入上限。"
+version = "2.0.0"
 contract = "1.22"
 entry = "init.ts"
 capabilities = ["server-rpc"]
