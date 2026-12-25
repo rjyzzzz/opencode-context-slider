@@ -1,0 +1,7 @@
+id = "astra-context"
+name = "Astra 上下文"
+description = "在会话右上角拖动滑块，或使用 /ctx，按目录分别调节 GPT-6.3 Astra 和 Fast 的输入窗口。"
+version = "1.1.0"
+contract = "1.22"
+entry = "init.ts"
+capabilities = ["server-rpc"]
