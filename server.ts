@@ -1,6 +1,7 @@
 import { Plugin, Rpc } from "@opencode/plugin"
-import { MAX_INPUT, PLUGIN, findModel, validInput } from "./gui/limits.ts"
-import type { Change, Entry, ModelRef, Snapshot } from "./gui/limits.ts"
+import { MIN_INPUT, PLUGIN, findModel, folder, validInput, windowsPath } from "./gui/limits.ts"
+import type { Change, Entry, Snapshot } from "./gui/limits.ts"
+import { key, loadOverrides, overrides, storageKey } from "./storage.ts"
 
 const modelRef = {
   providerID: { type: "string", minLength: 1 },
@@ -43,7 +44,11 @@ const rpc = Rpc.define({
           directory: { type: "string" },
           ...modelRef,
           expected: { type: "integer", minimum: 0 },
-          input: { anyOf: [{ type: "integer", minimum: 1, maximum: MAX_INPUT }, { type: "null" }] },
+          input: { anyOf: [{ type: "integer", minimum: MIN_INPUT }, { type: "null" }] },
+          confirmation: {
+            type: "object", additionalProperties: false, required: ["input", "defaultInput"],
+            properties: { input: { type: "integer" }, defaultInput: { type: "integer" } },
+          },
         },
       },
       output,
@@ -52,15 +57,18 @@ const rpc = Rpc.define({
   events: {},
 })
 
-type Override = ModelRef & { input: number }
-const key = ({ providerID, id }: ModelRef) => JSON.stringify([providerID, id])
+// Some compatible endpoints omit type and give every entry the default text
+// output capability. Only match distinctive model families, not words like "vision".
+const nonChatFamily = /^(?:gpt-image-\d|chatgpt-image-latest|dall-e-\d|imagen-\d|sora-\d|text-embedding-(?:ada|\d)|whisper-\d|tts-\d|gpt-4o(?:-mini)?-(?:tts|transcribe))(?:[.\-_:]|$)/i
 
-function isChat(model: { enabled: boolean; type?: string; capabilities?: { output?: readonly string[] } }) {
-  if (!model.enabled) return false
-  // OpenAI-compatible and local models may omit type in the v2 catalog.
-  if (model.type) return model.type === "chat"
+function isChat(model: {
+  id: string; modelID?: string; enabled: boolean; type?: string; capabilities?: { output?: readonly string[] }
+}) {
+  if (!model.enabled || (model.type && model.type !== "chat")) return false
   const output = model.capabilities?.output
-  return !output?.length || output.includes("text")
+  if (output?.length && !output.includes("text")) return false
+  if (model.type === "chat") return true
+  return ![model.id, model.modelID].some((id) => id && nonChatFamily.test(id.slice(id.lastIndexOf("/") + 1)))
 }
 
 function windowSize(limit: { input?: number; context: number }): number {
@@ -69,35 +77,12 @@ function windowSize(limit: { input?: number; context: number }): number {
   return Math.max(0, input, limit.context)
 }
 
-function isOverride(value: unknown): value is Override {
-  if (!value || typeof value !== "object") return false
-  const ref = value as Partial<Override>
-  return typeof ref.id === "string" && !!ref.id &&
-    typeof ref.providerID === "string" && !!ref.providerID && validInput(ref.input)
-}
-
 export default Plugin.define({
   id: PLUGIN,
   async setup(ctx) {
     const directory = ctx.location.directory
-    const scope = encodeURIComponent(directory)
-    const storageKey = `v2/${scope}`
-    const saved = new Map<string, Override>()
-    const stored = await ctx.storage.get(storageKey)
-    if (Array.isArray(stored)) {
-      for (const record of stored) {
-        if (isOverride(record)) saved.set(key(record), record)
-      }
-    } else if (stored === undefined) {
-      // v1 stored two OpenAI overrides in thousands of tokens. An empty v2 list
-      // represents an explicit reset and must not revive those legacy settings.
-      for (const id of ["gpt-6.3-astra", "gpt-6.3-astra-fast"]) {
-        const k = await ctx.storage.get(`v1/${scope}/${id}`)
-        if (typeof k !== "number" || !Number.isInteger(k) || k < 128 || k > 872) continue
-        const record = { providerID: "openai", id, input: k * 1000 }
-        saved.set(key(record), record)
-      }
-    }
+    const store = storageKey(directory)
+    let saved = await loadOverrides(ctx.storage, directory)
 
     const defaults = new Map<string, number>()
     await ctx.model.transform((editor) => {
@@ -106,6 +91,7 @@ export default Plugin.define({
         const original = editor.get(providerID, id)
         if (!original || !isChat(original)) continue
         const base = windowSize(original.limit)
+        if (!validInput(input, base)) continue
         defaults.set(modelKey, base)
         // Some providers include the output budget in the total; others report
         // input == context. Keep each model's original margin and output limit.
@@ -127,7 +113,7 @@ export default Plugin.define({
         const modelKey = key(m)
         models.push({
           providerID: m.providerID, id: m.id, input,
-          defaultInput: defaults.get(modelKey) ?? input, custom: saved.has(modelKey),
+          defaultInput: defaults.get(modelKey) ?? input, custom: defaults.has(modelKey),
         })
       }
       return { directory, models }
@@ -137,9 +123,13 @@ export default Plugin.define({
       const { providerID, id, input } = change
       const before = await status()
       const current = findModel(before.models, change)
-      if (!current || (input !== null && !validInput(input)) || change.directory !== directory)
+      if (!current || folder(change.directory) !== folder(directory) ||
+          (input !== null && !validInput(input, current.defaultInput)))
         return { ...before, error: "invalid" }
       if (current.input !== change.expected) return { ...before, error: "stale" }
+      if (input !== null && input > current.defaultInput &&
+          (change.confirmation?.input !== input || change.confirmation.defaultInput !== current.defaultInput))
+        return { ...before, error: "confirmation-required" }
 
       // OpenCode replays transforms on a fresh catalog. Removing the override therefore
       // follows the actual provider default, even if a future release changes it.
@@ -153,7 +143,7 @@ export default Plugin.define({
         const effective = findModel(after.models, change)
         if (!effective || (input !== null && effective.input !== input))
           throw new Error("override not effective")
-        await ctx.storage.set(storageKey, Array.from(saved.values()))
+        await ctx.storage.set(store, Array.from(saved.values()))
         return after
       } catch {
         if (previous === undefined) saved.delete(modelKey)
@@ -163,12 +153,31 @@ export default Plugin.define({
       }
     }
 
-    // Do not let another window read a provisional value or race a write.
+    // Two Windows spellings can have separate live OpenCode locations even
+    // though they share plugin storage. Refresh before reads, writes and prompts.
+    async function sync() {
+      if (!windowsPath(directory)) return
+      const latest = overrides(await ctx.storage.get(store))
+      if (latest.size === saved.size && [...latest].every(([k, v]) => saved.get(k)?.input === v.input)) return
+      const previous = saved
+      saved = latest
+      try {
+        await ctx.model.reload()
+      } catch (error) {
+        saved = previous
+        throw error
+      }
+    }
+
     let pending: Promise<void> = Promise.resolve()
-    function serialize(fn: () => Promise<Snapshot>) {
-      const result = pending.then(fn)
+    function serialize<T>(fn: () => Promise<T>) {
+      const result = pending.then(sync).then(fn)
       pending = result.then(() => {}, () => {})
       return result
+    }
+    if (windowsPath(directory)) {
+      // No prompt contents are needed. A storage error must not block a chat.
+      await ctx.session.hook("prompt", () => serialize(() => Promise.resolve()).catch(() => {}))
     }
     await ctx.rpc.register(rpc, {
       status: () => serialize(status),

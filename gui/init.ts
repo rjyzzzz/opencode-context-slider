@@ -1,6 +1,6 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
-import { MAX_INPUT, PLUGIN, display, estimate, findModel, folder, parseK, presets, scale } from "./limits"
+import { PLUGIN, bounds, display, estimate, findModel, folder, parseK, prepareChange, presets, scale } from "./limits"
 import type { Change, Entry, ModelRef, Snapshot } from "./limits"
 import { addHeader } from "./header"
 
@@ -20,6 +20,7 @@ export default plugin.defineWindow((ctx) => {
   let error = ""
   let busy = false
   let attempt = 0
+  let dragCeiling = 0
 
   function selected() {
     return state && findModel(state.models, selectedRef)
@@ -27,6 +28,7 @@ export default plugin.defineWindow((ctx) => {
 
   function choose(model: Entry) {
     selectedRef = { providerID: model.providerID, id: model.id }
+    dragCeiling = 0
     error = ""
     field.SetText(model.input ? String(model.input / 1000) : "")
     changed.Fire()
@@ -99,16 +101,19 @@ export default plugin.defineWindow((ctx) => {
 
   function save(reset: boolean) {
     const model = selected()
-    const input = reset ? null : parseK(field.Text())
-    if (busy || !state || !model || input === undefined) return
+    if (busy || !state || !model) return
+    const input = reset ? null : parseK(field.Text(), model.defaultInput)
+    if (input === undefined) return
     if (input === null ? !model.custom : input === model.input) return
-    const change = { directory: state.directory, providerID: model.providerID, id: model.id, expected: model.input, input }
+    const target = state.directory
     const ticket = ++attempt
     busy = true
     error = ""
     changed.Fire()
     task.spawn(async () => {
       try {
+        const change = await prepareChange(target, model, input, (opts) => dialog.ConfirmAsync(opts))
+        if (!change || ticket !== attempt) return
         const data = await request(change.directory, change)
         header.update(data)
         if (ticket !== attempt) return
@@ -140,8 +145,9 @@ export default plugin.defineWindow((ctx) => {
   const hint = (text: string) => ui.text(text, { color: "text-base", size: 12, wrap: true })
 
   function controls(view: View, model: Entry, models: Entry[]) {
-    const input = parseK(field.Text())
-    const range = scale(model)
+    const input = parseK(field.Text(), model.defaultInput)
+    const limits = bounds(model.defaultInput)
+    const range = scale(model, Math.max(dragCeiling, input ?? 0))
     const providers = Array.from(new Set(models.map((m) => m.providerID)))
     const choices = models.filter((m) => m.providerID === model.providerID)
     return ui.col({ w: "full", gap: 14 }, [
@@ -168,6 +174,7 @@ export default plugin.defineWindow((ctx) => {
       ui.col({ gap: 9, w: "full" }, [
         ui.row({ align: "center", gap: 8 }, [
           ui.text("上下文输入上限", { weight: "medium", size: 14 }),
+          ui.text(`滑块 ${range.min / 1000}–${range.max / 1000}K`, { color: "text-weak", size: 12 }),
           ui.spacer({ grow: 1 }),
           ui.field({
             key: "amount", editor: field, w: 112, mono: true, disabled: busy,
@@ -180,7 +187,11 @@ export default plugin.defineWindow((ctx) => {
           key: "limit", w: "full", help: "拖动滑块或在数字框输入精确值", ...range,
           value: Math.min(range.max, Math.max(range.min, input ?? model.input)), disabled: busy,
           onChange: view.Handler((e) => {
-            if (e.numberValue !== undefined && !busy) field.SetText(String(Math.round(e.numberValue) / 1000))
+            if (e.numberValue === undefined || busy) return
+            // Keep the expanded scale fixed while the user drags back from a
+            // typed value larger than the initial slider maximum.
+            dragCeiling = range.max
+            field.SetText(String(Math.round(e.numberValue) / 1000))
           }),
         }),
         ui.row({ w: "full", gap: 5, wrap: true }, presets(model).map((n) => ui.button({
@@ -191,7 +202,7 @@ export default plugin.defineWindow((ctx) => {
       ]),
       ui.col({ w: "full", fill: "surface-1", border: "border-weak", borderWidth: 1, radius: 8, pad: 12, gap: 6 }, [
         input === undefined
-          ? ui.text(`请输入大于 0 且不超过 ${MAX_INPUT / 1000} 的 K 值，最多三位小数。`, { color: "status-danger", size: 13 })
+          ? ui.text(`请输入 ${limits.min / 1000}K 至 ${limits.max / 1000}K，最多三位小数。`, { color: "status-danger", size: 13, wrap: true })
           : ui.text(estimate(input), { weight: "medium", size: 13 }),
         hint(`默认输入上限 ${display(model.defaultInput)} · 1K = 1,000 tokens · 预计预留 15%（至少 16K）`),
         input !== undefined && input > model.defaultInput && ui.text("超过默认值可能增加用量或被服务端拒绝。请确认提供商支持该长度。", {

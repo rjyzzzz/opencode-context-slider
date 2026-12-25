@@ -1,6 +1,6 @@
 import ui from "@opencode/ui"
-import { display, estimate, findModel, folder, scale, validInput } from "./limits"
-import type { Change, ModelRef, Snapshot } from "./limits"
+import { display, estimate, findModel, folder, prepareChange, scale, validInput } from "./limits"
+import type { Change, Entry, ModelRef, Snapshot } from "./limits"
 
 export function addHeader(
   ctx: WindowContext,
@@ -10,6 +10,7 @@ export function addHeader(
   const server = ctx.GetService("Server")
   const sessions = ctx.GetService("Sessions")
   const composer = ctx.GetService("Composer")
+  const dialog = ctx.GetService("Dialog")
   const toast = ctx.GetService("Toast")
   const changed = ctx.CreateSignal()
   let snapshot: Snapshot | undefined
@@ -45,13 +46,15 @@ export function addHeader(
     })
   }
 
-  function apply(change: Change & { input: number }, key: string) {
-    if (saving || draft?.key !== key || draft.input !== change.input) return
+  function apply(directory: string, model: Entry, input: number, key: string) {
+    if (saving || draft?.key !== key || draft.input !== input) return
     saving = true
     generation++
     changed.Fire()
     task.spawn(async () => {
       try {
+        const change = await prepareChange(directory, model, input, (opts) => dialog.ConfirmAsync(opts))
+        if (!change || draft?.key !== key) return
         const data = await request(change.directory, change)
         update(data)
         const actual = findModel(data.models, change)
@@ -116,7 +119,7 @@ export function addHeader(
             help: `${providerID} / ${id} · 输入上限 ${display(input)} · 拖动后点应用`,
             onChange: view.Handler((event) => {
               const next = Math.round(event.numberValue ?? NaN)
-              if (saving || !validInput(next)) return
+              if (saving || !validInput(next, entry.defaultInput)) return
               draft = next === entry.input ? undefined : { key, input: next }
               changed.Fire()
             }),
@@ -125,7 +128,7 @@ export function addHeader(
             ui.button({
               key: "apply", text: saving ? "保存中…" : `应用 ${display(input)}`, w: 78, variant: "primary", size: "small",
               disabled: saving, help: `${estimate(input)}。${note}。`,
-              onPress: view.Handler(() => apply({ directory: catalog.directory, providerID, id, expected: entry.input, input }, key)),
+              onPress: view.Handler(() => apply(catalog.directory, entry, input, key)),
             }),
             ui.iconButton({
               key: "cancel", icon: "close", variant: "ghost", size: "small", disabled: saving,
